@@ -3,7 +3,8 @@ Windows Multi-Monitor Theater Mode (MMTM)
 =======================================
 Focuses on a selected "Theater" monitor while casting a borderless fullscreen
 overlay of diffused ambient colors—sampled from the center section of pixels
-on the Theater monitor—onto selected "Diffused" monitors.
+on the Theater monitor, or pulsed reactively to system audio in Music Mode—
+onto selected "Diffused" monitors.
 
 Settings are persisted in: %LOCALAPPDATA%\\MMTM\\settings.json
 """
@@ -12,10 +13,13 @@ from __future__ import annotations
 
 import colorsys
 import ctypes
-from ctypes import wintypes
+from ctypes import POINTER, cast, wintypes
 import json
+import math
 import os
 from pathlib import Path
+import random
+import struct
 import sys
 import threading
 import time
@@ -28,6 +32,7 @@ from PySide6.QtCore import (
     QPointF,
     Qt,
     QThread,
+    QTimer,
     Signal,
     Slot,
 )
@@ -43,7 +48,9 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
+    QDialog,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -62,7 +69,8 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "Windows Multi-Monitor Theater Mode"
 APP_SHORT_NAME = "MMTM"
-APP_VERSION = "0.1.0"
+APP_USER_MODEL_ID = "MMTM.WindowsMultiMonitorTheaterMode.1"
+APP_VERSION = "0.2.2"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -73,7 +81,17 @@ DEFAULT_SLIDER_VALUES = {
     "overlay_opacity": 96,
     "brightness": 85,
     "saturation": 120,
+    "music_sensitivity": 150,
 }
+
+MUSIC_PATTERNS = [
+    "Random Bright Pulse",
+    "Rainbow Wave",
+    "Color Rain",
+    "Solid Color Pulse",
+    "Aurora Drift",
+    "Beat Strobe Burst",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +118,7 @@ def get_settings_path() -> Path:
 class MMTMSettings:
     theater_monitor: Optional[str] = None
     diffused_monitors: List[str] = field(default_factory=list)
+    mode: str = "Theater Mode (Screen)"  # "Theater Mode (Screen)" | "Music Mode (Audio)"
     sample_fps: int = DEFAULT_SLIDER_VALUES["sample_fps"]
     center_sample_percent: int = DEFAULT_SLIDER_VALUES["center_sample_percent"]
     smoothing: int = DEFAULT_SLIDER_VALUES["smoothing"]              # 0 (instant) .. 95 (ultra-smooth)
@@ -107,6 +126,9 @@ class MMTMSettings:
     brightness: int = DEFAULT_SLIDER_VALUES["brightness"]            # 20 .. 100 (%)
     saturation: int = DEFAULT_SLIDER_VALUES["saturation"]            # 50 .. 200 (%)
     diffusion_style: str = "Ambient Edge Wash"
+    music_pattern: str = "Random Bright Pulse"
+    music_sensitivity: int = DEFAULT_SLIDER_VALUES["music_sensitivity"]  # 50 .. 300 (%)
+    music_solid_color: str = "#00B4FF"
     hide_cursor_on_diffused: bool = False
     auto_minimize: bool = False
     minimize_to_tray: bool = True
@@ -131,7 +153,7 @@ class MMTMSettings:
 
 
 # ---------------------------------------------------------------------------
-# Windows DPI Awareness, Accent Color & Monitor Enumeration
+# Windows DPI Awareness, AppUserModelID, Single Instance, Accent & Monitors
 # ---------------------------------------------------------------------------
 
 def enable_per_monitor_dpi_awareness() -> None:
@@ -140,7 +162,6 @@ def enable_per_monitor_dpi_awareness() -> None:
         return
     try:
         user32 = ctypes.windll.user32
-        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
         if hasattr(user32, "SetProcessDpiAwarenessContext"):
             user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         else:
@@ -149,13 +170,53 @@ def enable_per_monitor_dpi_awareness() -> None:
         pass
 
 
+def set_windows_app_user_model_id() -> None:
+    """Ensure Windows taskbar groups and displays our custom icon instead of python.exe."""
+    if not IS_WINDOWS:
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
+def acquire_single_instance_mutex() -> Tuple[Optional[int], bool]:
+    """
+    Create a named Windows mutex to prevent multiple instances.
+    Returns (mutex_handle, already_running).
+    """
+    if not IS_WINDOWS:
+        return (None, False)
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        handle = kernel32.CreateMutexW(None, False, "Local\\MMTM_SingleInstance_Mutex_v1")
+        ERROR_ALREADY_EXISTS = 183
+        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            if handle:
+                kernel32.CloseHandle(handle)
+            return (None, True)
+        return (handle, False)
+    except Exception:
+        return (None, False)
+
+
+def release_single_instance_mutex(handle: Optional[int]) -> None:
+    if IS_WINDOWS and handle:
+        try:
+            ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
 def get_windows_accent_color() -> Tuple[int, int, int]:
     """
     Read the current Microsoft Windows accent color (R, G, B).
     Checks HKCU\\Software\\Microsoft\\Windows\\DWM\\AccentColor first,
     then ColorizationColor, then DwmGetColorizationColor.
     """
-    default_rgb = (0, 120, 212)  # Windows 11 default blue
+    default_rgb = (0, 120, 212)
     if not IS_WINDOWS:
         return default_rgb
 
@@ -167,7 +228,6 @@ def get_windows_accent_color() -> Tuple[int, int, int]:
             r"Software\Microsoft\Windows\DWM",
         ) as key:
             try:
-                # Stored as ABGR DWORD: 0xAABBGGRR
                 val, _ = winreg.QueryValueEx(key, "AccentColor")
                 r = val & 0xFF
                 g = (val >> 8) & 0xFF
@@ -177,7 +237,6 @@ def get_windows_accent_color() -> Tuple[int, int, int]:
                 pass
 
             try:
-                # Stored as ARGB DWORD: 0xAARRGGBB
                 val, _ = winreg.QueryValueEx(key, "ColorizationColor")
                 r = (val >> 16) & 0xFF
                 g = (val >> 8) & 0xFF
@@ -202,14 +261,13 @@ def get_windows_accent_color() -> Tuple[int, int, int]:
 
 
 def apply_dwm_accent_titlebar(hwnd: int, rgb: Tuple[int, int, int], text_rgb: Tuple[int, int, int]) -> None:
-    """Apply the Windows 11 DWM caption & text color to the main window titlebar."""
+    """Apply the Windows 11 DWM caption & text color to a window titlebar."""
     if not IS_WINDOWS or not hwnd:
         return
     try:
         dwmapi = ctypes.windll.dwmapi
         DWMWA_CAPTION_COLOR = 35
         DWMWA_TEXT_COLOR = 36
-        # COLORREF is 0x00BBGGRR
         cap_ref = wintypes.DWORD(rgb[0] | (rgb[1] << 8) | (rgb[2] << 16))
         txt_ref = wintypes.DWORD(text_rgb[0] | (text_rgb[1] << 8) | (text_rgb[2] << 16))
         dwmapi.DwmSetWindowAttribute(
@@ -228,11 +286,128 @@ def apply_dwm_accent_titlebar(hwnd: int, rgb: Tuple[int, int, int], text_rgb: Tu
         pass
 
 
+def find_ico_path() -> Optional[Path]:
+    """Locate mmtm.ico in PyInstaller _MEIPASS, next to mmtm.py, or in CWD."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "mmtm.ico")
+    candidates.extend([
+        Path(sys.executable).resolve().parent / "mmtm.ico",
+        Path(__file__).resolve().parent / "mmtm.ico",
+        Path.cwd() / "mmtm.ico",
+    ])
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def apply_win32_window_icon(hwnd: int, ico_path: Optional[Path]) -> None:
+    """Force Windows title bar and taskbar to use mmtm.ico via LoadImageW + WM_SETICON."""
+    if not IS_WINDOWS or not hwnd or ico_path is None or not ico_path.is_file():
+        return
+    try:
+        user32 = ctypes.windll.user32
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x00000010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        SM_CXICON = 11
+        SM_CYICON = 12
+        SM_CXSMICON = 49
+        SM_CYSMICON = 50
+        GCLP_HICON = -14
+        GCLP_HICONSM = -34
+
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+
+        sm_cx = user32.GetSystemMetrics(SM_CXSMICON) or 16
+        sm_cy = user32.GetSystemMetrics(SM_CYSMICON) or 16
+        bg_cx = user32.GetSystemMetrics(SM_CXICON) or 32
+        bg_cy = user32.GetSystemMetrics(SM_CYICON) or 32
+
+        h_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, sm_cx, sm_cy, LR_LOADFROMFILE)
+        h_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, bg_cx, bg_cy, LR_LOADFROMFILE)
+
+        set_class_ptr = getattr(user32, "SetClassLongPtrW", user32.SetClassLongW)
+        set_class_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+
+        if h_small:
+            user32.SendMessageW(wintypes.HWND(hwnd), WM_SETICON, ICON_SMALL, h_small)
+            set_class_ptr(wintypes.HWND(hwnd), GCLP_HICONSM, h_small)
+        if h_big:
+            user32.SendMessageW(wintypes.HWND(hwnd), WM_SETICON, ICON_BIG, h_big)
+            set_class_ptr(wintypes.HWND(hwnd), GCLP_HICON, h_big)
+    except Exception:
+        pass
+
+
+def load_app_icon(accent_rgb: Tuple[int, int, int]) -> QIcon:
+    """
+    Load mmtm.ico into a QIcon. Extracts embedded PNG frames directly so Qt
+    renders crisp icons even if the qico imageformat plugin is unavailable.
+    """
+    ico_path = find_ico_path()
+    if ico_path is not None:
+        try:
+            data = ico_path.read_bytes()
+            if len(data) >= 6:
+                _, typ, count = struct.unpack_from("<HHH", data, 0)
+                if typ == 1 and count > 0:
+                    icon = QIcon()
+                    for i in range(count):
+                        entry_off = 6 + i * 16
+                        if entry_off + 16 > len(data):
+                            break
+                        _, _, _, _, _, _, size, offset = struct.unpack_from("<BBBBHHII", data, entry_off)
+                        chunk = data[offset:offset + size]
+                        if chunk.startswith(b"\x89PNG"):
+                            pix = QPixmap()
+                            if pix.loadFromData(chunk, "PNG") and not pix.isNull():
+                                icon.addPixmap(pix)
+                    if icon.availableSizes():
+                        return icon
+        except Exception:
+            pass
+
+        icon = QIcon(str(ico_path))
+        if not icon.isNull() and icon.availableSizes():
+            return icon
+
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setBrush(QColor(*accent_rgb))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(4, 10, 56, 44, 10, 10)
+    p.setBrush(QColor(20, 24, 34))
+    p.drawRoundedRect(12, 18, 40, 28, 5, 5)
+    p.end()
+    return QIcon(pix)
+
+
 @dataclass
 class MonitorInfo:
-    device_name: str       # e.g. \\.\DISPLAY1
-    short_device: str      # e.g. DISPLAY1
-    friendly_name: str     # e.g. DELL U2723QE or Generic PnP Monitor
+    device_name: str
+    short_device: str
+    friendly_name: str
     x: int
     y: int
     width: int
@@ -256,10 +431,7 @@ class MonitorInfo:
 
 
 def _get_friendly_monitor_names() -> Dict[str, str]:
-    """
-    Query Windows DisplayConfig (CCD API) to map GDI device names (e.g. \\\\.\\DISPLAY1)
-    to friendly EDID monitor names (e.g. 'LG ULTRAGEAR').
-    """
+    """Query Windows DisplayConfig (CCD API) to map GDI device names to EDID monitor names."""
     names: Dict[str, str] = {}
     if not IS_WINDOWS:
         return names
@@ -382,7 +554,6 @@ def _get_friendly_monitor_names() -> Dict[str, str]:
 def enumerate_monitors() -> List[MonitorInfo]:
     """Enumerate all active Windows monitors with device name and current resolution."""
     if not IS_WINDOWS:
-        # Fallback using mss for non-Windows inspection/testing
         monitors: List[MonitorInfo] = []
         with mss.mss() as sct:
             for idx, m in enumerate(sct.monitors[1:], start=1):
@@ -517,7 +688,7 @@ def enumerate_monitors() -> List[MonitorInfo]:
 
 
 # ---------------------------------------------------------------------------
-# Center-Pixel Sampling & Color Processing
+# Center-Pixel Sampling & Color Processing (Theater Mode)
 # ---------------------------------------------------------------------------
 
 def compute_center_sample_region(monitor: MonitorInfo, center_percent: int) -> Dict[str, int]:
@@ -595,7 +766,6 @@ class ColorSamplerWorker(QThread):
 
                     region = compute_center_sample_region(self._monitor, center_pct)
                     shot = sct.grab(region)
-                    # BGRA uint8 buffer -> downsample with stride for ultra-fast averaging
                     arr = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(
                         shot.height, shot.width, 4
                     )
@@ -608,7 +778,6 @@ class ColorSamplerWorker(QThread):
                         float(mean_bgr[0]),
                     )
 
-                    # Exponential smoothing: higher smoothing -> slower, cinematic fade
                     alpha = max(0.05, 1.0 - (smoothing / 100.0))
                     self._current_rgb[0] += (target_r - self._current_rgb[0]) * alpha
                     self._current_rgb[1] += (target_g - self._current_rgb[1]) * alpha
@@ -632,11 +801,135 @@ class ColorSamplerWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
+# Windows Core Audio Peak Metering (Music Mode)
+# ---------------------------------------------------------------------------
+
+class MusicAudioWorker(QThread):
+    """
+    Background thread that reads live Windows system audio peak levels via
+    Core Audio (pycaw IAudioMeterInformation) and emits smoothed intensity (0..1)
+    and beat-transient flags at ~40 FPS.
+    """
+
+    audio_sampled = Signal(float, bool)
+    error_occurred = Signal(str)
+
+    def __init__(self, settings: MMTMSettings) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._running = True
+        self._sensitivity = settings.music_sensitivity
+        self._smoothing = settings.smoothing
+        self._brightness = settings.brightness
+
+    def update_live_settings(self, settings: MMTMSettings) -> None:
+        with self._lock:
+            self._sensitivity = settings.music_sensitivity
+            self._smoothing = settings.smoothing
+            self._brightness = settings.brightness
+
+    def stop_sampling(self) -> None:
+        self._running = False
+
+    def run(self) -> None:
+        if not IS_WINDOWS:
+            # Non-Windows gentle demo pulse for syntax/UI verification
+            t = 0.0
+            while self._running:
+                level = 0.5 + 0.45 * math.sin(t)
+                self.audio_sampled.emit(level, math.sin(t) > 0.92)
+                t += 0.25
+                time.sleep(0.03)
+            return
+
+        co_initialized = False
+        try:
+            from comtypes import CLSCTX_ALL, CoInitialize, CoUninitialize
+            from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+
+            CoInitialize()
+            co_initialized = True
+
+            devices = AudioUtilities.GetSpeakers()
+            target = getattr(devices, "_dev", devices)
+            interface = target.Activate(IAudioMeterInformation._iid_, CLSCTX_ALL, None)
+            meter = cast(interface, POINTER(IAudioMeterInformation))
+
+            smoothed_level = 0.0
+            avg_level = 0.05
+            last_beat_time = 0.0
+
+            while self._running:
+                t_start = time.perf_counter()
+                with self._lock:
+                    sens = self._sensitivity / 100.0
+                    smoothing = self._smoothing
+                    bright_scale = max(0.2, self._brightness / 100.0)
+
+                raw_peak = float(meter.GetPeakValue())
+                scaled = min(1.0, max(0.0, raw_peak * sens))
+
+                # Responsive attack, configurable decay
+                if scaled > smoothed_level:
+                    smoothed_level += (scaled - smoothed_level) * 0.65
+                else:
+                    decay = max(0.08, 1.0 - (smoothing / 105.0))
+                    smoothed_level += (scaled - smoothed_level) * decay
+
+                # Beat / transient detection
+                is_beat = False
+                if scaled > max(0.14, avg_level * 1.42) and (t_start - last_beat_time) > 0.16:
+                    is_beat = True
+                    last_beat_time = t_start
+                avg_level = avg_level * 0.92 + scaled * 0.08
+
+                final_intensity = min(1.0, max(0.04, smoothed_level * bright_scale))
+                self.audio_sampled.emit(final_intensity, is_beat)
+
+                elapsed = time.perf_counter() - t_start
+                sleep_time = (1.0 / 40.0) - elapsed
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+
+        except ImportError:
+            self.error_occurred.emit(
+                "Music Mode requires 'pycaw' and 'comtypes'.\n"
+                "Please run: pip install -r requirements.txt"
+            )
+        except Exception as exc:
+            self.error_occurred.emit(f"Audio metering error: {exc}")
+        finally:
+            if co_initialized:
+                try:
+                    from comtypes import CoUninitialize
+                    CoUninitialize()
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
 # Borderless Fullscreen Diffused Overlay & Corner On-The-Fly Toggle
 # ---------------------------------------------------------------------------
 
+class _RainDrop:
+    __slots__ = ("x_frac", "y_frac", "speed", "length", "hue")
+
+    def __init__(self) -> None:
+        self.reset(random_y=True)
+
+    def reset(self, random_y: bool = False) -> None:
+        self.x_frac = random.uniform(0.03, 0.97)
+        self.y_frac = random.uniform(-0.3, 1.0) if random_y else random.uniform(-0.35, -0.05)
+        self.speed = random.uniform(0.012, 0.032)
+        self.length = random.uniform(0.18, 0.42)
+        self.hue = random.random()
+
+
 class DiffusedOverlayWindow(QWidget):
-    """Borderless fullscreen overlay rendering diffused ambient color on a monitor."""
+    """
+    Borderless fullscreen overlay rendering diffused ambient color (Theater Mode)
+    or audio-reactive pulsing patterns (Music Mode) on a monitor.
+    """
 
     def __init__(
         self,
@@ -644,6 +937,9 @@ class DiffusedOverlayWindow(QWidget):
         style: str = "Ambient Edge Wash",
         opacity_pct: int = 96,
         hide_cursor: bool = False,
+        mode: str = "Theater Mode (Screen)",
+        music_pattern: str = "Random Bright Pulse",
+        music_solid_color: str = "#00B4FF",
     ) -> None:
         super().__init__(
             None,
@@ -652,7 +948,18 @@ class DiffusedOverlayWindow(QWidget):
         self.monitor = monitor
         self._color = QColor(18, 22, 32)
         self._style = style
+        self._mode = mode
+        self._music_pattern = music_pattern
+        self._music_solid_color = QColor(music_solid_color)
         self.effect_enabled = True
+
+        # Music animation state
+        self._music_level = 0.25
+        self._hue = random.random()
+        self._secondary_hue = (self._hue + 0.35) % 1.0
+        self._beat_flash = 0.0
+        self._rain_drops = [_RainDrop() for _ in range(18)]
+
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setWindowTitle(f"{APP_SHORT_NAME} Overlay - {monitor.short_device}")
         self.setWindowOpacity(max(0.2, min(1.0, opacity_pct / 100.0)))
@@ -693,8 +1000,14 @@ class DiffusedOverlayWindow(QWidget):
         style: str,
         opacity_pct: int,
         hide_cursor: bool,
+        mode: str,
+        music_pattern: str,
+        music_solid_color: str,
     ) -> None:
         self._style = style
+        self._mode = mode
+        self._music_pattern = music_pattern
+        self._music_solid_color = QColor(music_solid_color)
         self.setWindowOpacity(max(0.2, min(1.0, opacity_pct / 100.0)))
         self.setCursor(Qt.BlankCursor if hide_cursor else Qt.ArrowCursor)
         self.update()
@@ -705,35 +1018,136 @@ class DiffusedOverlayWindow(QWidget):
         if self.effect_enabled:
             self.update()
 
+    @Slot(float, bool)
+    def set_music_frame(self, level: float, is_beat: bool) -> None:
+        self._music_level = level
+        if is_beat:
+            self._beat_flash = 1.0
+            if self._music_pattern in ("Random Bright Pulse", "Beat Strobe Burst"):
+                self._hue = (self._hue + random.uniform(0.18, 0.65)) % 1.0
+                self._secondary_hue = (self._hue + random.uniform(0.2, 0.5)) % 1.0
+        else:
+            self._beat_flash = max(0.0, self._beat_flash - 0.12)
+
+        if self._music_pattern == "Rainbow Wave":
+            self._hue = (self._hue + 0.004 + level * 0.018) % 1.0
+            self._secondary_hue = (self._hue + 0.33) % 1.0
+        elif self._music_pattern == "Aurora Drift":
+            self._hue = (self._hue + 0.002 + level * 0.008) % 1.0
+            self._secondary_hue = (self._hue + 0.22) % 1.0
+        elif self._music_pattern == "Color Rain":
+            speed_boost = 0.6 + level * 2.6
+            for drop in self._rain_drops:
+                drop.y_frac += drop.speed * speed_boost
+                if drop.y_frac - drop.length > 1.05:
+                    drop.reset(random_y=False)
+                    if is_beat:
+                        drop.hue = (self._hue + random.uniform(-0.15, 0.15)) % 1.0
+
+        if self.effect_enabled:
+            self.update()
+
+    def _hsv_qcolor(self, hue: float, sat: float, val: float) -> QColor:
+        r, g, b = colorsys.hsv_to_rgb(hue % 1.0, max(0.0, min(1.0, sat)), max(0.0, min(1.0, val)))
+        return QColor(int(r * 255), int(g * 255), int(b * 255))
+
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, False)
         rect = self.rect()
         w, h = rect.width(), rect.height()
 
+        if self._mode == "Music Mode (Audio)":
+            self._paint_music_mode(painter, rect, w, h)
+            return
+
+        # Theater Mode (Screen Sampling)
         if self._style == "Solid Diffused":
             painter.fillRect(rect, self._color)
             return
 
         if self._style == "Ambient Edge Wash":
             grad = QLinearGradient(0, 0, w, h)
-            lighter = self._color.lighter(128)
-            darker = self._color.darker(155)
-            grad.setColorAt(0.0, lighter)
+            grad.setColorAt(0.0, self._color.lighter(128))
             grad.setColorAt(0.5, self._color)
-            grad.setColorAt(1.0, darker)
+            grad.setColorAt(1.0, self._color.darker(155))
             painter.fillRect(rect, grad)
             return
 
-        # "Soft Radial Glow" — deep theater vignette with diffused center glow
         bg = self._color.darker(185)
         painter.fillRect(rect, bg)
-        center = QPointF(w * 0.5, h * 0.5)
-        radius = max(w, h) * 0.72
-        rad = QRadialGradient(center, radius)
+        rad = QRadialGradient(QPointF(w * 0.5, h * 0.5), max(w, h) * 0.72)
         rad.setColorAt(0.0, self._color.lighter(115))
         rad.setColorAt(0.55, self._color)
         rad.setColorAt(1.0, bg)
+        painter.fillRect(rect, rad)
+
+    def _paint_music_mode(self, painter: QPainter, rect, w: int, h: int) -> None:
+        lvl = self._music_level
+        pat = self._music_pattern
+
+        if pat == "Solid Color Pulse":
+            base = self._music_solid_color
+            h_c, s_c, v_c, _ = base.getHsvF()
+            pulse_v = max(0.06, min(1.0, v_c * (0.12 + 0.88 * lvl)))
+            col = self._hsv_qcolor(max(0.0, h_c), s_c, pulse_v)
+            bg = col.darker(220)
+            rad = QRadialGradient(QPointF(w * 0.5, h * 0.5), max(w, h) * (0.45 + 0.4 * lvl))
+            rad.setColorAt(0.0, col.lighter(120))
+            rad.setColorAt(0.6, col)
+            rad.setColorAt(1.0, bg)
+            painter.fillRect(rect, rad)
+            return
+
+        if pat == "Rainbow Wave":
+            v = max(0.10, min(1.0, 0.18 + 0.82 * lvl))
+            grad = QLinearGradient(0, 0, w, h)
+            grad.setColorAt(0.0, self._hsv_qcolor(self._hue, 0.95, v))
+            grad.setColorAt(0.5, self._hsv_qcolor((self._hue + 0.25) % 1.0, 0.95, v))
+            grad.setColorAt(1.0, self._hsv_qcolor((self._hue + 0.5) % 1.0, 0.95, v * 0.85))
+            painter.fillRect(rect, grad)
+            return
+
+        if pat == "Color Rain":
+            bg_v = 0.04 + 0.12 * lvl
+            painter.fillRect(rect, self._hsv_qcolor(self._hue, 0.65, bg_v))
+            col_w = max(40, int(w * 0.09))
+            for drop in self._rain_drops:
+                x = int(drop.x_frac * w) - col_w // 2
+                y_head = int(drop.y_frac * h)
+                y_tail = int((drop.y_frac - drop.length) * h)
+                grad = QLinearGradient(x, y_tail, x, y_head)
+                head_col = self._hsv_qcolor(drop.hue, 0.95, min(1.0, 0.35 + 0.65 * lvl))
+                tail_col = QColor(head_col.red(), head_col.green(), head_col.blue(), 0)
+                grad.setColorAt(0.0, tail_col)
+                grad.setColorAt(0.75, head_col)
+                grad.setColorAt(1.0, head_col.lighter(135))
+                painter.fillRect(x, y_tail, col_w, max(10, y_head - y_tail), grad)
+            return
+
+        if pat == "Aurora Drift":
+            v = max(0.10, min(1.0, 0.16 + 0.84 * lvl))
+            grad = QLinearGradient(0, h, w, 0)
+            grad.setColorAt(0.0, self._hsv_qcolor(self._hue, 0.88, v * 0.55))
+            grad.setColorAt(0.45, self._hsv_qcolor(self._secondary_hue, 0.92, v))
+            grad.setColorAt(1.0, self._hsv_qcolor((self._hue + 0.55) % 1.0, 0.85, v * 0.7))
+            painter.fillRect(rect, grad)
+            return
+
+        if pat == "Beat Strobe Burst":
+            v = max(0.03, min(1.0, 0.06 + 0.94 * max(lvl, self._beat_flash)))
+            col = self._hsv_qcolor(self._hue, 0.98, v)
+            painter.fillRect(rect, col)
+            return
+
+        # Default: "Random Bright Pulse"
+        v = max(0.08, min(1.0, 0.14 + 0.86 * lvl))
+        c1 = self._hsv_qcolor(self._hue, 0.95, v)
+        c2 = self._hsv_qcolor(self._secondary_hue, 0.90, v * 0.65)
+        rad = QRadialGradient(QPointF(w * 0.5, h * 0.5), max(w, h) * (0.45 + 0.45 * lvl))
+        rad.setColorAt(0.0, c1.lighter(120))
+        rad.setColorAt(0.55, c1)
+        rad.setColorAt(1.0, c2.darker(150))
         painter.fillRect(rect, rad)
 
 
@@ -844,6 +1258,89 @@ class CornerToggleWidget(QWidget):
 
 
 # ---------------------------------------------------------------------------
+# Already-Running Single-Instance Notice Dialog (10s Auto-Close)
+# ---------------------------------------------------------------------------
+
+class AlreadyRunningDialog(QDialog):
+    """Notifies the user that MMTM is already running and auto-closes in 10 seconds."""
+
+    def __init__(self, accent_rgb: Tuple[int, int, int], app_icon: QIcon) -> None:
+        super().__init__()
+        self._remaining = 10
+        self.accent_rgb = accent_rgb
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(app_icon)
+        self.setMinimumSize(540, 160)
+
+        r, g, b = accent_rgb
+        accent = QColor(r, g, b)
+        text_hex, text_rgb = _contrast_text_hex(accent_rgb)
+        self.setStyleSheet(
+            f"""
+            QDialog {{
+                background-color: {accent.darker(210).name()};
+                color: #F4F6FA;
+                font-family: "Segoe UI", sans-serif;
+                font-size: 10pt;
+            }}
+            QPushButton {{
+                background-color: {accent.name()};
+                color: {text_hex};
+                border: 1px solid {accent.lighter(125).name()};
+                border-radius: 6px;
+                padding: 6px 18px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: {accent.lighter(125).name()};
+            }}
+            """
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(10)
+
+        msg = QLabel(f"{APP_NAME} is already running.")
+        msg.setWordWrap(True)
+        msg.setStyleSheet("font-size: 11pt; font-weight: 600; color: #FFFFFF;")
+        self.countdown_lbl = QLabel(f"This window will close automatically in {self._remaining} seconds.")
+        self.countdown_lbl.setStyleSheet("color: #CBD5E1; font-size: 9pt;")
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+
+        layout.addWidget(msg)
+        layout.addWidget(self.countdown_lbl)
+        layout.addStretch()
+        layout.addLayout(btn_row)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(1000)
+
+        self._text_rgb = text_rgb
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        apply_dwm_accent_titlebar(int(self.winId()), self.accent_rgb, self._text_rgb)
+        apply_win32_window_icon(int(self.winId()), find_ico_path())
+
+    def _tick(self) -> None:
+        self._remaining -= 1
+        if self._remaining <= 0:
+            self._timer.stop()
+            self.accept()
+        else:
+            self.countdown_lbl.setText(
+                f"This window will close automatically in {self._remaining} seconds."
+            )
+
+
+# ---------------------------------------------------------------------------
 # Main Application Window (Styled in Live Windows Accent Color)
 # ---------------------------------------------------------------------------
 
@@ -852,20 +1349,6 @@ def _contrast_text_hex(rgb: Tuple[int, int, int]) -> Tuple[str, Tuple[int, int, 
     if luminance > 0.58:
         return ("#111111", (17, 17, 17))
     return ("#FFFFFF", (255, 255, 255))
-
-
-def _make_tray_icon(rgb: Tuple[int, int, int]) -> QIcon:
-    pix = QPixmap(64, 64)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setBrush(QColor(*rgb))
-    p.setPen(Qt.NoPen)
-    p.drawRoundedRect(4, 10, 56, 44, 10, 10)
-    p.setBrush(QColor(20, 24, 34))
-    p.drawRoundedRect(12, 18, 40, 28, 5, 5)
-    p.end()
-    return QIcon(pix)
 
 
 class MonitorRowWidget(QFrame):
@@ -915,28 +1398,33 @@ class MonitorRowWidget(QFrame):
 class MMTMMainWindow(QMainWindow):
     """Main control window for Windows Multi-Monitor Theater Mode."""
 
-    def __init__(self) -> None:
+    def __init__(self, app_icon: QIcon) -> None:
         super().__init__()
         self.settings = MMTMSettings.load()
         self.monitors: List[MonitorInfo] = []
         self.monitor_rows: Dict[str, MonitorRowWidget] = {}
         self.overlay_pairs: List[Tuple[DiffusedOverlayWindow, CornerToggleWidget]] = []
         self.sampler: Optional[ColorSamplerWorker] = None
+        self.music_worker: Optional[MusicAudioWorker] = None
         self.is_running = False
 
         self.accent_rgb = get_windows_accent_color()
         self.text_hex, self.text_rgb = _contrast_text_hex(self.accent_rgb)
+        self.app_icon = app_icon
 
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(700, 620)
+        self.setWindowIcon(self.app_icon)
+        self.setMinimumSize(720, 680)
         self._build_ui()
         self._build_tray()
         self._apply_windows_accent_theme()
+        self._update_mode_ui()
         self.refresh_monitors()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         apply_dwm_accent_titlebar(int(self.winId()), self.accent_rgb, self.text_rgb)
+        apply_win32_window_icon(int(self.winId()), find_ico_path())
 
     def closeEvent(self, event) -> None:
         self._stop_theater_mode()
@@ -1007,12 +1495,23 @@ class MMTMMainWindow(QMainWindow):
         mon_layout.addWidget(scroll, stretch=1)
         root.addWidget(mon_group, stretch=1)
 
-        # Diffusion & Sampling Options Group
-        opt_group = QGroupBox("Diffusion & Sampling Options")
+        # Diffusion, Mode & Sampling Options Group
+        opt_group = QGroupBox("Mode, Diffusion & Sampling Options")
         grid = QGridLayout(opt_group)
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(8)
 
+        # Row 0: Mode Selector
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["Theater Mode (Screen)", "Music Mode (Audio)"])
+        m_idx = self.mode_combo.findText(self.settings.mode)
+        if m_idx >= 0:
+            self.mode_combo.setCurrentIndex(m_idx)
+        self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
+        grid.addWidget(QLabel("Active Mode"), 0, 0)
+        grid.addWidget(self.mode_combo, 0, 1, 1, 2)
+
+        # Sliders
         self.center_slider, self.center_val = self._make_slider(
             10, 80, self.settings.center_sample_percent, "%"
         )
@@ -1031,22 +1530,32 @@ class MMTMMainWindow(QMainWindow):
         self.sat_slider, self.sat_val = self._make_slider(
             50, 200, self.settings.saturation, "%"
         )
+        self.music_sens_slider, self.music_sens_val = self._make_slider(
+            50, 300, self.settings.music_sensitivity, "%"
+        )
+
+        self.center_lbl = QLabel("Center Sample Area")
+        self.fps_lbl = QLabel("Sample Rate")
+        self.music_sens_lbl = QLabel("Music Sensitivity")
 
         rows = [
-            ("Center Sample Area", self.center_slider, self.center_val),
-            ("Sample Rate", self.fps_slider, self.fps_val),
-            ("Color Smoothing", self.smooth_slider, self.smooth_val),
-            ("Overlay Opacity", self.opacity_slider, self.opacity_val),
-            ("Overlay Brightness", self.bright_slider, self.bright_val),
-            ("Color Saturation", self.sat_slider, self.sat_val),
+            (self.center_lbl, self.center_slider, self.center_val),
+            (self.fps_lbl, self.fps_slider, self.fps_val),
+            (QLabel("Color Smoothing"), self.smooth_slider, self.smooth_val),
+            (QLabel("Overlay Opacity"), self.opacity_slider, self.opacity_val),
+            (QLabel("Overlay Brightness"), self.bright_slider, self.bright_val),
+            (QLabel("Color Saturation"), self.sat_slider, self.sat_val),
+            (self.music_sens_lbl, self.music_sens_slider, self.music_sens_val),
         ]
-        for idx, (label, slider, val_lbl) in enumerate(rows):
-            grid.addWidget(QLabel(label), idx, 0)
+        for idx, (label, slider, val_lbl) in enumerate(rows, start=1):
+            grid.addWidget(label, idx, 0)
             grid.addWidget(slider, idx, 1)
             grid.addWidget(val_lbl, idx, 2)
             slider.valueChanged.connect(self._on_option_changed)
 
-        # Style & Restore Defaults Row
+        # Style / Music Pattern & Restore Defaults Row
+        style_row_idx = len(rows) + 1
+        self.style_label = QLabel("Diffusion Style")
         self.style_combo = QComboBox()
         self.style_combo.addItems(["Ambient Edge Wash", "Soft Radial Glow", "Solid Diffused"])
         idx = self.style_combo.findText(self.settings.diffusion_style)
@@ -1054,17 +1563,30 @@ class MMTMMainWindow(QMainWindow):
             self.style_combo.setCurrentIndex(idx)
         self.style_combo.currentTextChanged.connect(self._on_option_changed)
 
+        self.music_pattern_combo = QComboBox()
+        self.music_pattern_combo.addItems(MUSIC_PATTERNS)
+        p_idx = self.music_pattern_combo.findText(self.settings.music_pattern)
+        if p_idx >= 0:
+            self.music_pattern_combo.setCurrentIndex(p_idx)
+        self.music_pattern_combo.currentTextChanged.connect(self._on_option_changed)
+
+        self.solid_color_btn = QPushButton("Color")
+        self.solid_color_btn.setFixedWidth(68)
+        self.solid_color_btn.clicked.connect(self._pick_music_solid_color)
+
         self.restore_defaults_btn = QPushButton("Restore Defaults")
         self.restore_defaults_btn.setToolTip("Reset all sliders back to their original default values")
         self.restore_defaults_btn.clicked.connect(self.restore_slider_defaults)
 
         style_row = QHBoxLayout()
-        style_row.setSpacing(10)
+        style_row.setSpacing(8)
         style_row.addWidget(self.style_combo, stretch=1)
+        style_row.addWidget(self.music_pattern_combo, stretch=1)
+        style_row.addWidget(self.solid_color_btn)
         style_row.addWidget(self.restore_defaults_btn)
 
-        grid.addWidget(QLabel("Diffusion Style"), len(rows), 0)
-        grid.addLayout(style_row, len(rows), 1, 1, 2)
+        grid.addWidget(self.style_label, style_row_idx, 0)
+        grid.addLayout(style_row, style_row_idx, 1, 1, 2)
 
         toggles_row = QHBoxLayout()
         self.auto_min_cb = QCheckBox("Auto-minimize on Start")
@@ -1078,7 +1600,7 @@ class MMTMMainWindow(QMainWindow):
             cb.toggled.connect(self._on_option_changed)
             toggles_row.addWidget(cb)
 
-        grid.addLayout(toggles_row, len(rows) + 1, 0, 1, 3)
+        grid.addLayout(toggles_row, style_row_idx + 1, 0, 1, 3)
         root.addWidget(opt_group)
 
         # Start / Stop & Status Bar
@@ -1093,7 +1615,7 @@ class MMTMMainWindow(QMainWindow):
         self.start_btn.setMinimumHeight(42)
         self.start_btn.clicked.connect(self.start_theater_mode)
 
-        self.stop_btn = QPushButton("Stop Theater Mode")
+        self.stop_btn = QPushButton("Stop")
         self.stop_btn.setObjectName("StopButton")
         self.stop_btn.setMinimumHeight(42)
         self.stop_btn.setEnabled(False)
@@ -1115,11 +1637,11 @@ class MMTMMainWindow(QMainWindow):
         return slider, lbl
 
     def _build_tray(self) -> None:
-        self.tray_icon = QSystemTrayIcon(_make_tray_icon(self.accent_rgb), self)
+        self.tray_icon = QSystemTrayIcon(self.app_icon, self)
         self.tray_icon.setToolTip(APP_NAME)
         menu = QMenu()
-        self.tray_start_act = QAction("Start Theater Mode", self)
-        self.tray_stop_act = QAction("Stop Theater Mode", self)
+        self.tray_start_act = QAction("Start", self)
+        self.tray_stop_act = QAction("Stop", self)
         self.tray_stop_act.setEnabled(False)
         show_act = QAction("Show Window", self)
         quit_act = QAction("Exit", self)
@@ -1259,6 +1781,29 @@ class MMTMMainWindow(QMainWindow):
             """
         )
 
+    def _update_mode_ui(self) -> None:
+        is_music = self.mode_combo.currentText() == "Music Mode (Audio)"
+        self.style_combo.setVisible(not is_music)
+        self.music_pattern_combo.setVisible(is_music)
+        self.solid_color_btn.setVisible(
+            is_music and self.music_pattern_combo.currentText() == "Solid Color Pulse"
+        )
+        self.style_label.setText("Music Pattern" if is_music else "Diffusion Style")
+
+        self.center_lbl.setEnabled(not is_music)
+        self.center_slider.setEnabled(not is_music)
+        self.center_val.setEnabled(not is_music)
+        self.fps_lbl.setEnabled(not is_music)
+        self.fps_slider.setEnabled(not is_music)
+        self.fps_val.setEnabled(not is_music)
+
+        self.music_sens_lbl.setEnabled(is_music)
+        self.music_sens_slider.setEnabled(is_music)
+        self.music_sens_val.setEnabled(is_music)
+
+        if not self.is_running:
+            self.start_btn.setText("Start Music Mode" if is_music else "Start Theater Mode")
+
     # ------------------------------------------------------------------
     # Monitor Selection & Settings Sync
     # ------------------------------------------------------------------
@@ -1271,13 +1816,11 @@ class MMTMMainWindow(QMainWindow):
 
         self.monitors = enumerate_monitors()
 
-        # Remove trailing stretch before re-adding
         while self.mon_list_layout.count():
             item = self.mon_list_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
-        # Default selection if no saved theater monitor matches
         known_devices = {m.device_name for m in self.monitors}
         if self.settings.theater_monitor not in known_devices and self.monitors:
             primary = next((m for m in self.monitors if m.is_primary), self.monitors[0])
@@ -1317,6 +1860,7 @@ class MMTMMainWindow(QMainWindow):
             (self.opacity_slider, DEFAULT_SLIDER_VALUES["overlay_opacity"]),
             (self.bright_slider, DEFAULT_SLIDER_VALUES["brightness"]),
             (self.sat_slider, DEFAULT_SLIDER_VALUES["saturation"]),
+            (self.music_sens_slider, DEFAULT_SLIDER_VALUES["music_sensitivity"]),
         ]
         for slider, val in slider_map:
             slider.blockSignals(True)
@@ -1329,7 +1873,27 @@ class MMTMMainWindow(QMainWindow):
         self.opacity_val.setText(f"{DEFAULT_SLIDER_VALUES['overlay_opacity']}%")
         self.bright_val.setText(f"{DEFAULT_SLIDER_VALUES['brightness']}%")
         self.sat_val.setText(f"{DEFAULT_SLIDER_VALUES['saturation']}%")
+        self.music_sens_val.setText(f"{DEFAULT_SLIDER_VALUES['music_sensitivity']}%")
         self._on_option_changed()
+
+    @Slot()
+    def _pick_music_solid_color(self) -> None:
+        color = QColorDialog.getColor(
+            QColor(self.settings.music_solid_color),
+            self,
+            "Select Music Pulse Solid Color",
+        )
+        if color.isValid():
+            self.settings.music_solid_color = color.name()
+            self._on_option_changed()
+
+    @Slot(str)
+    def _on_mode_changed(self, _text: str) -> None:
+        self._on_option_changed()
+        self._update_mode_ui()
+        if self.is_running:
+            self._stop_theater_mode()
+            self.start_theater_mode()
 
     @Slot(str, bool)
     def _on_theater_toggled(self, device_name: str, checked: bool) -> None:
@@ -1367,25 +1931,34 @@ class MMTMMainWindow(QMainWindow):
         ]
 
     def _on_option_changed(self) -> None:
+        self.settings.mode = self.mode_combo.currentText()
         self.settings.center_sample_percent = self.center_slider.value()
         self.settings.sample_fps = self.fps_slider.value()
         self.settings.smoothing = self.smooth_slider.value()
         self.settings.overlay_opacity = self.opacity_slider.value()
         self.settings.brightness = self.bright_slider.value()
         self.settings.saturation = self.sat_slider.value()
+        self.settings.music_sensitivity = self.music_sens_slider.value()
         self.settings.diffusion_style = self.style_combo.currentText()
+        self.settings.music_pattern = self.music_pattern_combo.currentText()
         self.settings.auto_minimize = self.auto_min_cb.isChecked()
         self.settings.hide_cursor_on_diffused = self.hide_cursor_cb.isChecked()
         self.settings.minimize_to_tray = self.tray_cb.isChecked()
+        self._update_mode_ui()
         self._save_settings()
 
         if self.sampler is not None:
             self.sampler.update_live_settings(self.settings)
+        if self.music_worker is not None:
+            self.music_worker.update_live_settings(self.settings)
         for ov, _ in self.overlay_pairs:
             ov.update_appearance(
                 self.settings.diffusion_style,
                 self.settings.overlay_opacity,
                 self.settings.hide_cursor_on_diffused,
+                self.settings.mode,
+                self.settings.music_pattern,
+                self.settings.music_solid_color,
             )
 
     def _save_settings(self) -> None:
@@ -1395,7 +1968,7 @@ class MMTMMainWindow(QMainWindow):
             pass
 
     # ------------------------------------------------------------------
-    # Start / Stop Theater Mode
+    # Start / Stop Theater & Music Mode
     # ------------------------------------------------------------------
 
     @Slot()
@@ -1403,6 +1976,7 @@ class MMTMMainWindow(QMainWindow):
         if self.is_running:
             return
 
+        is_music = self.settings.mode == "Music Mode (Audio)"
         theater = next(
             (m for m in self.monitors if m.device_name == self.settings.theater_monitor),
             None,
@@ -1410,10 +1984,10 @@ class MMTMMainWindow(QMainWindow):
         diffused = [
             m for m in self.monitors
             if m.device_name in self.settings.diffused_monitors
-            and m.device_name != self.settings.theater_monitor
+            and (is_music or m.device_name != self.settings.theater_monitor)
         ]
 
-        if theater is None:
+        if not is_music and theater is None:
             QMessageBox.warning(
                 self,
                 APP_NAME,
@@ -1436,6 +2010,9 @@ class MMTMMainWindow(QMainWindow):
                 style=self.settings.diffusion_style,
                 opacity_pct=self.settings.overlay_opacity,
                 hide_cursor=self.settings.hide_cursor_on_diffused,
+                mode=self.settings.mode,
+                music_pattern=self.settings.music_pattern,
+                music_solid_color=self.settings.music_solid_color,
             )
             toggle = CornerToggleWidget(monitor=m, accent_rgb=self.accent_rgb)
             toggle.effect_toggled.connect(
@@ -1446,19 +2023,28 @@ class MMTMMainWindow(QMainWindow):
             toggle.show_in_corner()
             self.overlay_pairs.append((ov, toggle))
 
-        self.sampler = ColorSamplerWorker(theater, self.settings)
-        self.sampler.color_sampled.connect(self._on_color_sampled)
-        self.sampler.error_occurred.connect(self._on_sampler_error)
-        self.sampler.start()
+        if is_music:
+            self.music_worker = MusicAudioWorker(self.settings)
+            self.music_worker.audio_sampled.connect(self._on_music_sampled)
+            self.music_worker.error_occurred.connect(self._on_sampler_error)
+            self.music_worker.start()
+            self.status_label.setText(
+                f"Status: Music Mode ({self.settings.music_pattern}) | Diffused: {len(diffused)}"
+            )
+        else:
+            self.sampler = ColorSamplerWorker(theater, self.settings)
+            self.sampler.color_sampled.connect(self._on_color_sampled)
+            self.sampler.error_occurred.connect(self._on_sampler_error)
+            self.sampler.start()
+            self.status_label.setText(
+                f"Status: Theater Active — {theater.short_device} | Diffused: {len(diffused)}"
+            )
 
         self.is_running = True
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.tray_start_act.setEnabled(False)
         self.tray_stop_act.setEnabled(True)
-        self.status_label.setText(
-            f"Status: Active — Theater: {theater.short_device} | Diffused: {len(diffused)}"
-        )
 
         if self.settings.auto_minimize:
             self.showMinimized()
@@ -1484,6 +2070,11 @@ class MMTMMainWindow(QMainWindow):
             self.sampler.wait(1500)
             self.sampler = None
 
+        if self.music_worker is not None:
+            self.music_worker.stop_sampling()
+            self.music_worker.wait(1500)
+            self.music_worker = None
+
         for ov, toggle in self.overlay_pairs:
             toggle.close()
             toggle.deleteLater()
@@ -1503,10 +2094,15 @@ class MMTMMainWindow(QMainWindow):
         for ov, _ in self.overlay_pairs:
             ov.set_diffused_color(r, g, b)
 
+    @Slot(float, bool)
+    def _on_music_sampled(self, level: float, is_beat: bool) -> None:
+        for ov, _ in self.overlay_pairs:
+            ov.set_music_frame(level, is_beat)
+
     @Slot(str)
     def _on_sampler_error(self, message: str) -> None:
         self.stop_theater_mode()
-        QMessageBox.critical(self, APP_NAME, f"Screen sampling error:\n{message}")
+        QMessageBox.critical(self, APP_NAME, message)
 
     def _restore_window(self) -> None:
         self.showNormal()
@@ -1516,14 +2112,30 @@ class MMTMMainWindow(QMainWindow):
 
 def main() -> int:
     enable_per_monitor_dpi_awareness()
+    set_windows_app_user_model_id()
+
+    mutex_handle, already_running = acquire_single_instance_mutex()
+
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(APP_SHORT_NAME)
     app.setQuitOnLastWindowClosed(True)
 
-    window = MMTMMainWindow()
-    window.show()
-    return app.exec()
+    accent_rgb = get_windows_accent_color()
+    app_icon = load_app_icon(accent_rgb)
+    app.setWindowIcon(app_icon)
+
+    if already_running:
+        dlg = AlreadyRunningDialog(accent_rgb, app_icon)
+        dlg.exec()
+        return 0
+
+    try:
+        window = MMTMMainWindow(app_icon)
+        window.show()
+        return app.exec()
+    finally:
+        release_single_instance_mutex(mutex_handle)
 
 
 if __name__ == "__main__":
