@@ -2,7 +2,7 @@
 
 A lightweight Windows desktop utility that keeps your focus on a single **Theater** monitor while casting borderless, always-on-top diffused ambient color overlays and audio-reactive visualizations onto your surrounding **Diffused** monitors.
 
-**Current Version:** `v0.3.0`  
+**Current Version:** `v0.3.1`  
 **Author:** Gemini
 
 ---
