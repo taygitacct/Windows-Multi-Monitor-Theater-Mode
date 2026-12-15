@@ -6,7 +6,7 @@ import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QThread, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -240,7 +240,7 @@ class MMTMMainWindow(QMainWindow):
         self.overlay_pairs: List[Tuple[DiffusedOverlayWindow, CornerToggleWidget]] = []
         self.sampler: Optional[ColorSamplerWorker] = None
         self.music_worker: Optional[MusicAudioWorker] = None
-        self._retired_threads: List[object] = []
+        self._retired_threads: List[QThread] = []
         self._mode_switch_pending = False
         self.is_running = False
         self._quitting = False
@@ -291,6 +291,10 @@ class MMTMMainWindow(QMainWindow):
         self._save_timer.stop()
         self._hotkeys.unregister()
         self._stop_theater_mode()
+        for thread in list(self._retired_threads):
+            thread.wait()
+            if not thread.isRunning():
+                self._retired_threads.remove(thread)
         self._flush_settings()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
@@ -298,8 +302,7 @@ class MMTMMainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.removeNativeEventFilter(self._hotkeys)
-            if self._quitting:
-                app.quit()
+            app.quit()
         event.accept()
 
     def changeEvent(self, event) -> None:
@@ -1069,7 +1072,7 @@ class MMTMMainWindow(QMainWindow):
         if self.settings.auto_minimize:
             self.showMinimized()
 
-    def _on_retired_thread_finished(self, thread_obj: object) -> None:
+    def _on_retired_thread_finished(self, thread_obj: QThread) -> None:
         if thread_obj in self._retired_threads:
             self._retired_threads.remove(thread_obj)
 
